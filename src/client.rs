@@ -1,232 +1,130 @@
-use arboard::{Clipboard, ImageData};
-use flate2::{read::ZlibDecoder, write::ZlibEncoder, Compression};
-use futures_channel::mpsc::UnboundedSender;
-use futures_util::{future::select, pin_mut, StreamExt};
-use serde::{Deserialize, Serialize};
-use std::io::prelude::*;
-use std::{
-    borrow::Cow,
-    sync::{Arc, Mutex},
+use std::{io, sync::Arc, time::Duration};
+
+use futures_util::{SinkExt, StreamExt};
+use tokio::{
+    net::TcpStream,
+    task::spawn_blocking,
+    time::{sleep, timeout},
 };
-use tokio::net::TcpStream;
-use tokio::spawn;
 use tokio_tungstenite::{connect_async_with_config, MaybeTlsStream, WebSocketStream};
-use tungstenite::Message;
-use ulid::Ulid;
+use tungstenite::{
+    client::IntoClientRequest,
+    http::{header::SEC_WEBSOCKET_PROTOCOL, HeaderValue, Uri},
+    Message,
+};
 
-use crate::config::{RETRY_CONNECT_INTERVAL_IN_SECONDS, WEB_SOCKET_CONFIG};
-use crate::notify::notify;
+use crate::{
+    clipboard::Clipboard,
+    config::{RETRY_CONNECT_INTERVAL_IN_SECONDS, WEB_SOCKET_CONFIG},
+    notify::notify,
+    protocol::{ClipboardContent, SUBPROTOCOL},
+};
 
-enum ClipboardCache<'a> {
-    Text(String),
-    Image(ImageData<'a>),
-}
+pub async fn start(addr: String) -> io::Result<()> {
+    let uri = addr.parse::<Uri>().map_err(io::Error::other)?;
+    uri.clone()
+        .into_client_request()
+        .map_err(io::Error::other)?;
+    let clipboard = Clipboard::open().await?;
 
-struct ClientState {
-    cache: ClipboardCache<'static>,
-    image_info: ClipboardMessageImage,
-    id: String,
-    timestamp: u64,
-}
-
-#[derive(Serialize, Deserialize)]
-struct ClipboardMessageImage {
-    width: usize,
-    height: usize,
-}
-
-#[derive(Serialize, Deserialize)]
-struct ClipboardMessageText {
-    content: String,
-}
-
-#[derive(Serialize, Deserialize)]
-enum ClipboardMessagePayload {
-    Text(ClipboardMessageText),
-    Image(ClipboardMessageImage),
-}
-
-#[derive(Serialize, Deserialize)]
-struct ClipboardMessage {
-    payload: ClipboardMessagePayload,
-}
-
-fn encode(bytes: Vec<u8>) -> Vec<u8> {
-    let mut encoder = ZlibEncoder::new(Vec::new(), Compression::default());
-    encoder.write_all(&bytes[..]).unwrap();
-    encoder.finish().unwrap()
-}
-
-fn decode(bytes: Vec<u8>) -> Vec<u8> {
-    let mut decoder = ZlibDecoder::new(&bytes[..]);
-    let mut decoded_bytes = Vec::new();
-    decoder.read_to_end(&mut decoded_bytes).unwrap();
-    decoded_bytes
-}
-
-fn serialize_clipboard_message(payload: ClipboardMessagePayload) -> String {
-    let message = ClipboardMessage { payload };
-
-    serde_json::to_string(&message).unwrap()
-}
-
-async fn check_clipboard(sender: UnboundedSender<Message>, state: Arc<Mutex<ClientState>>) {
     loop {
-        tokio::time::sleep(tokio::time::Duration::from_secs(2)).await;
-        let mut state = state.lock().unwrap();
-        let mut clipboard = Clipboard::new().unwrap();
-        let current = clipboard.get_image();
-        match current {
-            Ok(current) => {
-                if let ClipboardCache::Image(image) = &state.cache {
-                    if image.bytes == current.bytes {
-                        continue;
+        if clipboard.changes.has_changed().is_err() {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "clipboard worker stopped",
+            ));
+        }
+        match connect(uri.clone()).await {
+            Ok(ws) => {
+                println!("Connected: {addr}");
+                if let Err(error) = run(ws, &clipboard).await {
+                    if error.kind() == io::ErrorKind::BrokenPipe {
+                        return Err(error);
                     }
+                    eprintln!("Connection closed: {error}");
                 }
-                let payload = serialize_clipboard_message(ClipboardMessagePayload::Image(
-                    ClipboardMessageImage {
-                        width: current.width,
-                        height: current.height,
-                    },
-                ));
-                sender.unbounded_send(Message::Text(payload)).unwrap();
-                // compress image
-                sender
-                    .unbounded_send(Message::Binary(encode(current.bytes.to_vec())))
-                    .unwrap();
-                state.cache = ClipboardCache::Image(current);
+                continue;
             }
-            Err(arboard::Error::ContentNotAvailable) => {
-                let current = clipboard.get_text();
-                match current {
-                    Ok(current) => {
-                        if let ClipboardCache::Text(text) = &state.cache {
-                            if text == &current {
-                                continue;
+            Err(error) => eprintln!("Could not connect to {addr}: {error}"),
+        }
+        sleep(Duration::from_secs(RETRY_CONNECT_INTERVAL_IN_SECONDS)).await;
+    }
+}
+
+async fn connect(uri: Uri) -> io::Result<WebSocketStream<MaybeTlsStream<TcpStream>>> {
+    let mut request = uri.into_client_request().map_err(io::Error::other)?;
+    request.headers_mut().insert(
+        SEC_WEBSOCKET_PROTOCOL,
+        HeaderValue::from_static(SUBPROTOCOL),
+    );
+    let (mut ws, response) = timeout(
+        Duration::from_secs(15),
+        connect_async_with_config(request, Some(WEB_SOCKET_CONFIG)),
+    )
+    .await?
+    .map_err(io::Error::other)?;
+    if response.headers().get(SEC_WEBSOCKET_PROTOCOL)
+        != Some(&HeaderValue::from_static(SUBPROTOCOL))
+    {
+        let _ = ws.close(None).await;
+        return Err(io::Error::other("the relay must support copy-sync.v2"));
+    }
+    Ok(ws)
+}
+
+async fn run(
+    mut ws: WebSocketStream<MaybeTlsStream<TcpStream>>,
+    clipboard: &Clipboard,
+) -> io::Result<()> {
+    let mut changes = clipboard.changes.clone();
+    let mut sent_revision = changes.borrow_and_update().revision;
+    loop {
+        tokio::select! {
+            changed = changes.changed() => {
+                changed.map_err(|error| io::Error::new(io::ErrorKind::BrokenPipe, error))?;
+                let change = changes.borrow_and_update().clone();
+                if change.revision != sent_revision {
+                    if let Some(content) = change.content {
+                        match content.to_message() {
+                            Ok(message) => {
+                                timeout(Duration::from_secs(15), ws.send(message))
+                                    .await?
+                                    .map_err(io::Error::other)?;
+                                sent_revision = change.revision;
                             }
+                            Err(error) => eprintln!("Could not send clipboard: {error}"),
                         }
-                        let payload = serialize_clipboard_message(ClipboardMessagePayload::Text(
-                            ClipboardMessageText {
-                                content: current.to_string(),
-                            },
-                        ));
-                        sender.unbounded_send(Message::Text(payload)).unwrap();
-                        state.cache = ClipboardCache::Text(current);
                     }
-                    Err(_) => {}
                 }
             }
-            Err(_) => {}
+            incoming = ws.next() => match incoming {
+                Some(Ok(message @ (Message::Text(_) | Message::Binary(_)))) => {
+                    receive(message, clipboard).await?;
+                }
+                Some(Ok(Message::Close(_))) | None => return Ok(()),
+                Some(Ok(_)) => {}
+                Some(Err(error)) => return Err(io::Error::other(error)),
+            },
         }
     }
 }
 
-fn generate_ulid() -> String {
-    let ulid = Ulid::new();
-    ulid.to_string()
-}
-
-fn handle_message(message: Message, state: Arc<Mutex<ClientState>>) {
-    let mut state = state.lock().unwrap();
-    match message {
-        Message::Text(text) => {
-            let deserialized: ClipboardMessage = serde_json::from_str(&text).unwrap();
-            match deserialized.payload {
-                ClipboardMessagePayload::Text(payload) => {
-                    let mut clipboard = Clipboard::new().unwrap();
-                    let result = clipboard.set_text(&payload.content);
-                    if result.is_err() {
-                        println!("set text error: {:?}", result);
-                    }
-                    state.cache = ClipboardCache::Text(payload.content);
-                    state.id = generate_ulid();
-                    state.timestamp = 0;
-                }
-                ClipboardMessagePayload::Image(payload) => {
-                    state.image_info = payload;
-                    state.id = generate_ulid();
-                    state.timestamp = 0;
-                }
-            }
+async fn receive(message: Message, clipboard: &Clipboard) -> io::Result<()> {
+    let revision = clipboard.changes.borrow().revision;
+    let content = match spawn_blocking(move || ClipboardContent::from_message(message)).await? {
+        Ok(content) => Arc::new(content),
+        Err(error) => {
+            eprintln!("Discarding invalid clipboard message: {error}");
+            return Ok(());
         }
-        Message::Binary(binary) => {
-            let mut clipboard = Clipboard::new().unwrap();
-            let bytes = decode(binary);
-
-            let image = ImageData {
-                width: state.image_info.width,
-                height: state.image_info.height,
-                bytes: Cow::from(bytes),
-            };
-            let result = clipboard.set_image(image.clone());
-            if result.is_err() {
-                println!("set image error: {:?}", result);
-            }
-            state.cache = ClipboardCache::Image(image);
-            let info = &state.image_info;
-            notify(&format!("W: {} H: {}", info.width, info.height));
-        }
-        _ => {
-            println!("unknow, {}", message);
-        }
-    }
-}
-
-async fn run(ws: WebSocketStream<MaybeTlsStream<TcpStream>>) {
-    let state = Arc::new(Mutex::new(ClientState {
-        cache: ClipboardCache::Text(String::new()),
-        image_info: ClipboardMessageImage {
-            width: 0,
-            height: 0,
-        },
-        id: generate_ulid(),
-        timestamp: 0,
-    }));
-
-    let (tx, rx) = futures_channel::mpsc::unbounded();
-
-    let (write, read) = ws.split();
-
-    let forward_ws = rx.map(Ok).forward(write);
-
-    let handler = {
-        read.for_each(|message| async {
-            match message {
-                Ok(message) => {
-                    handle_message(message, state.clone());
-                }
-                Err(err) => {
-                    println!("{:?}", err);
-                }
-            }
-        })
     };
-
-    let check_clipboard_handler = spawn(check_clipboard(tx, state.clone()));
-
-    pin_mut!(forward_ws, handler);
-
-    select(forward_ws, handler).await;
-
-    check_clipboard_handler.abort();
-}
-
-pub async fn start(addr: String) {
-    loop {
-        let result = connect_async_with_config(&addr, Some(WEB_SOCKET_CONFIG)).await;
-        match result {
-            Ok((ws, _)) => {
-                println!("Connected: {}", addr);
-                run(ws).await;
-            }
-            Err(err) => {
-                println!("{:?}", err);
-                tokio::time::sleep(tokio::time::Duration::from_secs(
-                    RETRY_CONNECT_INTERVAL_IN_SECONDS,
-                ))
-                .await;
-                println!("Reconnecting: {}...", addr);
-            }
+    match clipboard.write_if_current(content.clone(), revision).await {
+        Ok(true) if matches!(content.as_ref(), ClipboardContent::Image(_)) => {
+            spawn_blocking(|| notify("Image copied to the clipboard"));
         }
+        Ok(_) => {}
+        Err(error) if error.kind() == io::ErrorKind::BrokenPipe => return Err(error),
+        Err(error) => eprintln!("Could not write clipboard: {error}"),
     }
+    Ok(())
 }

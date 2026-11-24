@@ -2,69 +2,107 @@ use std::{
     collections::HashMap,
     net::SocketAddr,
     sync::{Arc, Mutex},
+    time::Duration,
 };
 
-use futures_channel::mpsc::UnboundedSender;
-use futures_util::{StreamExt, TryStreamExt};
-use tokio::net::TcpStream;
-use tokio_tungstenite::accept_async_with_config;
-use tungstenite::Message;
+use futures_util::{SinkExt, StreamExt};
+use tokio::{net::TcpStream, sync::watch, time::timeout};
+use tokio_tungstenite::accept_hdr_async_with_config;
+use tungstenite::{
+    handshake::server::{ErrorResponse, Request, Response},
+    http::{header::SEC_WEBSOCKET_PROTOCOL, HeaderValue, StatusCode},
+    Message,
+};
 
-use crate::config::WEB_SOCKET_CONFIG;
+use crate::{
+    config::WEB_SOCKET_CONFIG,
+    protocol::{relayable, SUBPROTOCOL},
+};
 
-type UnboundedMessage = UnboundedSender<Message>;
+type PeerMap = Arc<Mutex<HashMap<SocketAddr, watch::Sender<Option<Arc<Message>>>>>>;
 
-type PeerMap = Arc<Mutex<HashMap<SocketAddr, UnboundedMessage>>>;
+#[allow(clippy::result_large_err)] // Tungstenite requires this callback's error type.
+fn negotiate(request: &Request, mut response: Response) -> Result<Response, ErrorResponse> {
+    let supports_v2 = request
+        .headers()
+        .get_all(SEC_WEBSOCKET_PROTOCOL)
+        .iter()
+        .filter_map(|header| header.to_str().ok())
+        .flat_map(|header| header.split(','))
+        .any(|protocol| protocol.trim() == SUBPROTOCOL);
+    if !supports_v2 {
+        let mut response = ErrorResponse::new(Some("The relay requires copy-sync.v2".into()));
+        *response.status_mut() = StatusCode::BAD_REQUEST;
+        return Err(response);
+    }
+    response.headers_mut().insert(
+        SEC_WEBSOCKET_PROTOCOL,
+        HeaderValue::from_static(SUBPROTOCOL),
+    );
+    Ok(response)
+}
 
-pub async fn handle_connection(map: PeerMap, raw_stream: TcpStream, addr: SocketAddr) {
-    let ws = accept_async_with_config(raw_stream, Some(WEB_SOCKET_CONFIG))
-        .await
-        .expect("whoops");
+async fn handle_connection(peers: PeerMap, stream: TcpStream, addr: SocketAddr) {
+    let handshake = accept_hdr_async_with_config(stream, negotiate, Some(WEB_SOCKET_CONFIG));
+    let mut ws = match timeout(Duration::from_secs(15), handshake).await {
+        Ok(Ok(ws)) => ws,
+        Ok(Err(error)) => {
+            eprintln!("Could not accept {addr}: {error}");
+            return;
+        }
+        Err(_) => return,
+    };
 
-    let (tx, rx) = futures_channel::mpsc::unbounded();
+    // Each peer only queues its latest pending clipboard value.
+    let (sender, mut outgoing) = watch::channel::<Option<Arc<Message>>>(None);
+    peers.lock().unwrap().insert(addr, sender);
 
-    map.lock().unwrap().insert(addr, tx);
-
-    let (outgoing, incoming) = ws.split();
-
-    let broadcast_incoming = incoming.try_for_each(|msg| {
-        match msg {
-            Message::Close(_) => {}
-            _ => {
-                let peers = map.lock().unwrap();
-
-                let broadcast_recipients = peers
-                    .iter()
-                    .filter(|(peer_addr, _)| peer_addr != &&addr)
-                    .map(|(_, ws_sink)| ws_sink);
-
-                for rec in broadcast_recipients {
-                    rec.unbounded_send(msg.clone()).unwrap();
+    loop {
+        tokio::select! {
+            incoming = ws.next() => match incoming {
+                Some(Ok(message)) if relayable(&message) => {
+                    let message = Arc::new(message);
+                    for (&peer, sender) in peers.lock().unwrap().iter() {
+                        if peer != addr {
+                            sender.send_replace(Some(message.clone()));
+                        }
+                    }
+                }
+                Some(Ok(Message::Close(_))) | None => break,
+                Some(Ok(_)) => {}
+                Some(Err(error)) => {
+                    eprintln!("Connection from {addr} closed: {error}");
+                    break;
+                }
+            },
+            changed = outgoing.changed() => {
+                if changed.is_err() {
+                    break;
+                }
+                let message = outgoing.borrow_and_update().clone();
+                if let Some(message) = message {
+                    if !matches!(
+                        timeout(Duration::from_secs(15), ws.send(message.as_ref().clone())).await,
+                        Ok(Ok(()))
+                    ) {
+                        break;
+                    }
                 }
             }
         }
+    }
 
-        futures_util::future::ok(())
-    });
-
-    let receive_from_others = rx.map(Ok).forward(outgoing);
-
-    futures_util::pin_mut!(broadcast_incoming, receive_from_others);
-    futures_util::future::select(broadcast_incoming, receive_from_others).await;
-
-    map.lock().unwrap().remove(&addr);
+    peers.lock().unwrap().remove(&addr);
 }
 
 pub async fn start(port: u16) {
-    // Use IPv6 unspecified address. On systems with IPv6 dual-stack enabled,
-    // this will also accept IPv4-mapped connections. If you need to ensure
-    // both stacks on all systems, consider binding separate IPv4 and IPv6 sockets.
-    let addr = format!("[::]:{}", port);
-    let state = PeerMap::new(Mutex::new(HashMap::new()));
-    let server = tokio::net::TcpListener::bind(addr).await;
-    let listener = server.expect("Failed to create server");
+    let addr = format!("[::]:{port}");
+    let peers = PeerMap::default();
+    let listener = tokio::net::TcpListener::bind(addr)
+        .await
+        .expect("Failed to create server");
 
     while let Ok((stream, addr)) = listener.accept().await {
-        tokio::spawn(handle_connection(state.clone(), stream, addr));
+        tokio::spawn(handle_connection(peers.clone(), stream, addr));
     }
 }

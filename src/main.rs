@@ -1,8 +1,10 @@
 use std::io;
 
 pub mod client;
+mod clipboard;
 pub mod config;
 pub mod notify;
+mod protocol;
 pub mod server;
 
 use clap::{Parser, Subcommand};
@@ -31,7 +33,7 @@ async fn main() -> Result<(), io::Error> {
 
     match cli.command {
         Some(Commands::Start { port }) => server::start(port).await,
-        Some(Commands::Connect { addr }) => client::start(addr).await,
+        Some(Commands::Connect { addr }) => client::start(addr).await?,
         None => {}
     }
 
