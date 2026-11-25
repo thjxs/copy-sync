@@ -8,14 +8,25 @@ authors = ["tan"]
 
 [dependencies]
 clap = { version = "4.1.8", features = ["derive"] }
+dirs = "6"
 futures-util = "0.3.26"
+hex = "0.4"
+hostname = "0.4"
+mdns-sd = "0.20"
 notify-rust = "4.8.0"
 png = "0.18"
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "ring"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 serde = { version = "1.0.159", features = ["derive"] }
 serde_json = "1.0.95"
+sha2 = "0.10"
+socket2 = "0.6"
+tempfile = "3"
 tokio = { version = "1.25.0", features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
 tokio-tungstenite = "0.18.0"
 tungstenite = "0.18.0"
+x509-parser = "0.18"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 calloop = "0.14"

@@ -7,7 +7,6 @@ use tungstenite::Message;
 
 use crate::config::{MAX_IMAGE_BYTES, MAX_IMAGE_PIXELS, MAX_TEXT_BYTES, MAX_TEXT_MESSAGE_BYTES};
 
-pub const SUBPROTOCOL: &str = "copy-sync.v2";
 const PNG_SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
 
 #[derive(Debug, PartialEq, Eq)]
@@ -53,14 +52,6 @@ impl ClipboardContent {
             }
             _ => Err(invalid_data("unsupported or oversized clipboard message")),
         }
-    }
-}
-
-pub fn relayable(message: &Message) -> bool {
-    match message {
-        Message::Text(text) => text.len() <= MAX_TEXT_MESSAGE_BYTES,
-        Message::Binary(png) => png.len() <= MAX_IMAGE_BYTES && png.starts_with(PNG_SIGNATURE),
-        _ => false,
     }
 }
 

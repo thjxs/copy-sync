@@ -11,5 +11,3 @@ pub const WEB_SOCKET_CONFIG: WebSocketConfig = WebSocketConfig {
     max_frame_size: Some(MAX_IMAGE_BYTES),
     accept_unmasked_frames: false,
 };
-
-pub const RETRY_CONNECT_INTERVAL_IN_SECONDS: u64 = 60;

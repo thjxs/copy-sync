@@ -1,11 +1,14 @@
-use std::io;
+use std::{io, net::SocketAddr};
 
-pub mod client;
 mod clipboard;
-pub mod config;
-pub mod notify;
+mod config;
+mod discovery;
+mod identity;
+mod notify;
+mod pairing;
 mod protocol;
-pub mod server;
+mod sync;
+mod transport;
 
 use clap::{Parser, Subcommand};
 
@@ -13,17 +16,36 @@ use clap::{Parser, Subcommand};
 #[command(author, version, about)]
 struct Cli {
     #[command(subcommand)]
-    command: Option<Commands>,
+    command: Commands,
 }
+
 #[derive(Subcommand)]
 enum Commands {
-    Start {
-        #[arg(short, long, default_value_t = 5120)]
-        port: u16,
+    /// Show nearby devices waiting to be paired
+    Discover,
+    /// Confirm a new pairing from both terminals
+    Pair {
+        /// Device name or fingerprint prefix from discover
+        #[arg(conflicts_with_all = ["listen", "addr"])]
+        device: Option<String>,
+        /// Advertise this device and accept a pairing request
+        #[arg(long, required_unless_present_any = ["device", "addr"], conflicts_with = "addr")]
+        listen: bool,
+        /// Dial an IP address and port instead of using discovery
+        #[arg(long)]
+        addr: Option<SocketAddr>,
+        /// Pairing port (chosen automatically when omitted)
+        #[arg(long, requires = "listen")]
+        port: Option<u16>,
     },
-    Connect {
+    /// Synchronize the clipboard directly with the paired device
+    Start {
+        /// Listening port on the device that accepted pairing (default: 5120)
+        #[arg(short, long, conflicts_with = "addr")]
+        port: Option<u16>,
+        /// Peer IP and port on the device that initiated pairing
         #[arg(short, long)]
-        addr: String,
+        addr: Option<SocketAddr>,
     },
 }
 
@@ -32,10 +54,11 @@ async fn main() -> Result<(), io::Error> {
     let cli = Cli::parse();
 
     match cli.command {
-        Some(Commands::Start { port }) => server::start(port).await,
-        Some(Commands::Connect { addr }) => client::start(addr).await?,
-        None => {}
+        Commands::Discover => pairing::discover().await,
+        Commands::Pair {
+            listen: true, port, ..
+        } => pairing::listen(port.unwrap_or(0)).await,
+        Commands::Pair { device, addr, .. } => pairing::dial(device, addr).await,
+        Commands::Start { port, addr } => sync::start(port, addr).await,
     }
-
-    Ok(())
 }
