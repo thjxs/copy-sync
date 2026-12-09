@@ -43,6 +43,6 @@ objc2-app-kit = { version = "0.3", default-features = false, features = ["NSPast
 objc2-foundation = { version = "0.3", default-features = false, features = ["NSArray", "NSData", "NSObject", "NSString", "std"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
-arboard = "3.3.0"
+arboard = "3.7.0"
 image = { version = "0.25.9", default-features = false, features = ["png"] }
-winapi = { version = "0.3.9", features = ["winuser"] }
+windows-sys = { version = "0.61", features = ["Win32_System_DataExchange"] }

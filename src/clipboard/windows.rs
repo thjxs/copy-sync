@@ -3,9 +3,12 @@ use std::{borrow::Cow, io};
 use arboard::{Clipboard, Error, ImageData};
 use image::{DynamicImage, ImageFormat, RgbaImage};
 use tokio::sync::{oneshot, watch};
-use winapi::um::winuser::GetClipboardSequenceNumber;
+use windows_sys::Win32::System::DataExchange::GetClipboardSequenceNumber;
 
-use crate::protocol::{check_image_dimensions, decode_image, encode_png};
+use crate::{
+    config::MAX_TEXT_BYTES,
+    protocol::{check_image_dimensions, decode_image, encode_png},
+};
 
 use super::{polling, polling::NativeClipboard, Change, ClipboardContent};
 
@@ -44,11 +47,15 @@ impl NativeClipboard for WindowsClipboard {
                 encode_png(DynamicImage::ImageRgba8(rgba)).map(Some)
             }
             Err(Error::ContentNotAvailable) => match self.0.get_text() {
-                Ok(text) => Ok(Some(ClipboardContent::Text(text))),
+                Ok(text) if text.len() <= MAX_TEXT_BYTES => Ok(Some(ClipboardContent::Text(text))),
+                Ok(_) => Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "clipboard text is too large",
+                )),
                 Err(Error::ContentNotAvailable) => Ok(None),
-                Err(error) => Err(io::Error::other(error)),
+                Err(error) => Err(read_error(error)),
             },
-            Err(error) => Err(io::Error::other(error)),
+            Err(error) => Err(read_error(error)),
         }
     }
 
@@ -78,5 +85,12 @@ impl NativeClipboard for WindowsClipboard {
             }
         }
         Ok(Some(self.change_count()))
+    }
+}
+
+fn read_error(error: Error) -> io::Error {
+    match error {
+        Error::ClipboardOccupied => io::Error::new(io::ErrorKind::WouldBlock, error),
+        _ => io::Error::other(error),
     }
 }
