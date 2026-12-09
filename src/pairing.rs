@@ -118,6 +118,7 @@ async fn confirm(device: &Device, session: Session, role: Role) -> io::Result<()
     let Session {
         mut websocket,
         fingerprint,
+        ..
     } = session;
     if fingerprint == device.identity.fingerprint {
         return Err(io::Error::other(

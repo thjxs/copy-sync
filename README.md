@@ -44,3 +44,15 @@ copy-sync start
 - Wayland 会话需要 `ext-data-control-v1`。可用 `wayland-info` 查看是否有 `ext_data_control_manager_v1`。
 - Windows 请在登录后的桌面会话中运行。如果 Windows 防火墙提示是否允许访问，请在可信的专用网络上允许 `copy-sync.exe`，以便使用设备发现和接收入站连接。
 - 两台设备都需要支持配对的版本。图片上限为 32 MiB 和 4000 万像素。
+
+## 从 KDE Dolphin 发送文件
+
+构建后，用准备长期使用的 copy-sync 可执行文件安装当前用户的 Dolphin 右键菜单。
+
+```sh
+./target/release/copy-sync install-dolphin-menu
+```
+
+将两台设备更新到支持文件传输的版本，并在两边运行 `copy-sync start`。在 Dolphin 右键单击一个本地文件，选择 **Send file via copy-sync**。也可以在 Linux 终端运行 `copy-sync send-file -- <文件路径>`。
+
+文件会通过现有的加密连接发送到已配对的设备。接收端将文件保存到系统下载目录，遇到重名时添加数字前缀。保存完成后，发送端会显示结果。

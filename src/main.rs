@@ -3,6 +3,9 @@ use std::{io, net::SocketAddr};
 mod clipboard;
 mod config;
 mod discovery;
+#[cfg(target_os = "linux")]
+mod file_menu;
+mod file_transfer;
 mod identity;
 mod notify;
 mod pairing;
@@ -47,6 +50,17 @@ enum Commands {
         #[arg(short, long)]
         addr: Option<SocketAddr>,
     },
+    /// Send a file to the connected device
+    #[cfg(target_os = "linux")]
+    SendFile {
+        file: std::path::PathBuf,
+        /// Show the result as a desktop notification
+        #[arg(long)]
+        notify: bool,
+    },
+    /// Add the Send file via copy-sync action to KDE Dolphin
+    #[cfg(target_os = "linux")]
+    InstallDolphinMenu,
 }
 
 #[tokio::main]
@@ -60,5 +74,9 @@ async fn main() -> Result<(), io::Error> {
         } => pairing::listen(port.unwrap_or(0)).await,
         Commands::Pair { device, addr, .. } => pairing::dial(device, addr).await,
         Commands::Start { port, addr } => sync::start(port, addr).await,
+        #[cfg(target_os = "linux")]
+        Commands::SendFile { file, notify } => file_menu::send_file(file, notify).await,
+        #[cfg(target_os = "linux")]
+        Commands::InstallDolphinMenu => file_menu::install(),
     }
 }

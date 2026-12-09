@@ -1,7 +1,8 @@
-use std::{io, net::SocketAddr, sync::Arc, time::Duration};
+use std::{collections::VecDeque, io, net::SocketAddr, sync::Arc, time::Duration};
 
 use futures_util::{SinkExt, StreamExt};
 use tokio::{
+    sync::{mpsc, watch},
     task::spawn_blocking,
     time::{interval_at, sleep, timeout, Instant, MissedTickBehavior},
 };
@@ -10,6 +11,7 @@ use tungstenite::Message;
 use crate::{
     clipboard::Clipboard,
     discovery::{self, Advertisement},
+    file_transfer::{FileRequest, FileRequests, Transfers},
     identity::{Device, Peer, Role},
     notify::notify,
     protocol::ClipboardContent,
@@ -20,6 +22,7 @@ const RECONNECT_DELAY: Duration = Duration::from_secs(2);
 const PING_INTERVAL: Duration = Duration::from_secs(10);
 const CONNECTION_TIMEOUT: Duration = Duration::from_secs(35);
 const SEND_TIMEOUT: Duration = Duration::from_secs(15);
+type LocalFiles = watch::Sender<Option<FileRequests>>;
 
 pub async fn start(port: Option<u16>, address: Option<SocketAddr>) -> io::Result<()> {
     let device = Device::open()?;
@@ -43,23 +46,47 @@ pub async fn start(port: Option<u16>, address: Option<SocketAddr>) -> io::Result
         _ => {}
     }
     let clipboard = Clipboard::open().await?;
+    let (file_requests, local_clients) = watch::channel(None);
+    #[cfg(target_os = "linux")]
+    let local = crate::file_menu::serve(local_clients);
+    #[cfg(not(target_os = "linux"))]
+    let local = async {
+        let _ = local_clients;
+        std::future::pending().await
+    };
 
     let connection = async {
         match peer.role {
-            Role::Listener => listen(&device, peer, &clipboard, port.unwrap_or(5120)).await,
-            Role::Dialer => connect(&device, peer, &clipboard, address).await,
+            Role::Listener => {
+                listen(
+                    &device,
+                    peer,
+                    &clipboard,
+                    &file_requests,
+                    port.unwrap_or(5120),
+                )
+                .await
+            }
+            Role::Dialer => connect(&device, peer, &clipboard, &file_requests, address).await,
         }
     };
     let mut changes = clipboard.changes.clone();
     tokio::select! {
         result = connection => result,
+        result = local => result,
         _ = async { while changes.changed().await.is_ok() {} } => {
             Err(io::Error::new(io::ErrorKind::BrokenPipe, "clipboard worker stopped"))
         }
     }
 }
 
-async fn listen(device: &Device, peer: &Peer, clipboard: &Clipboard, port: u16) -> io::Result<()> {
+async fn listen(
+    device: &Device,
+    peer: &Peer,
+    clipboard: &Clipboard,
+    file_requests: &LocalFiles,
+    port: u16,
+) -> io::Result<()> {
     let acceptor = transport::acceptor(&device.identity, Some(peer.fingerprint))?;
     let listener = transport::listen(port)?;
     let port = listener.local_addr()?.port();
@@ -70,7 +97,7 @@ async fn listen(device: &Device, peer: &Peer, clipboard: &Clipboard, port: u16) 
     loop {
         let (stream, address) = listener.accept().await?;
         match transport::accept(&acceptor, stream, Mode::Sync).await {
-            Ok(session) => sync_with(session, peer, clipboard).await?,
+            Ok(session) => sync_with(session, peer, clipboard, file_requests).await?,
             Err(error) => eprintln!("Connection from {address} declined: {error}"),
         }
     }
@@ -80,6 +107,7 @@ async fn connect(
     device: &Device,
     peer: &Peer,
     clipboard: &Clipboard,
+    file_requests: &LocalFiles,
     address: Option<SocketAddr>,
 ) -> io::Result<()> {
     let connector = transport::connector(&device.identity, Some(peer.fingerprint))?;
@@ -103,7 +131,7 @@ async fn connect(
         match connection {
             Ok(session) => {
                 last_error = None;
-                sync_with(session, peer, clipboard).await?;
+                sync_with(session, peer, clipboard, file_requests).await?;
             }
             Err(error) => {
                 let message = error.to_string();
@@ -117,9 +145,18 @@ async fn connect(
     }
 }
 
-async fn sync_with(session: Session, peer: &Peer, clipboard: &Clipboard) -> io::Result<()> {
+async fn sync_with(
+    session: Session,
+    peer: &Peer,
+    clipboard: &Clipboard,
+    file_requests: &LocalFiles,
+) -> io::Result<()> {
     println!("Connected: {}", peer.name);
-    match run(session.websocket, clipboard).await {
+    let (requests, incoming_requests) = mpsc::channel(1);
+    file_requests.send_replace(Some(requests));
+    let result = run(session, clipboard, incoming_requests).await;
+    file_requests.send_replace(None);
+    match result {
         Ok(()) => eprintln!("Disconnected from {}", peer.name),
         Err(error) if error.kind() == io::ErrorKind::BrokenPipe => return Err(error),
         Err(error) => eprintln!("Connection to {} closed: {error}", peer.name),
@@ -127,24 +164,76 @@ async fn sync_with(session: Session, peer: &Peer, clipboard: &Clipboard) -> io::
     Ok(())
 }
 
-async fn run(mut ws: WebSocket, clipboard: &Clipboard) -> io::Result<()> {
+enum Write {
+    Frame(Message),
+    Flush,
+}
+
+async fn run(
+    session: Session,
+    clipboard: &Clipboard,
+    requests: mpsc::Receiver<FileRequest>,
+) -> io::Result<()> {
+    let (mut sink, source) = session.websocket.split();
+    let (outgoing, mut writes) = mpsc::channel(1);
+    let writer = async {
+        while let Some(write) = writes.recv().await {
+            let result = match write {
+                Write::Frame(message) => timeout(SEND_TIMEOUT, sink.send(message)).await?,
+                Write::Flush => timeout(SEND_TIMEOUT, sink.flush()).await?,
+            };
+            result.map_err(io::Error::other)?;
+        }
+        Ok(())
+    };
+    tokio::select! {
+        result = writer => result,
+        result = exchange(source, clipboard, requests, outgoing, session.supports_files) => result,
+    }
+}
+
+async fn exchange(
+    mut source: futures_util::stream::SplitStream<WebSocket>,
+    clipboard: &Clipboard,
+    mut requests: mpsc::Receiver<FileRequest>,
+    outgoing: mpsc::Sender<Write>,
+    supports_files: bool,
+) -> io::Result<()> {
+    let mut files = Transfers::default();
+    let mut outbox = VecDeque::new();
     let mut changes = clipboard.changes.clone();
     let mut sent_revision = changes.borrow_and_update().revision;
     let mut last_received = Instant::now();
     let mut heartbeat = interval_at(last_received + PING_INTERVAL, PING_INTERVAL);
     heartbeat.set_missed_tick_behavior(MissedTickBehavior::Delay);
     loop {
+        if outbox.len() > 8 {
+            return Err(io::Error::other("peer is not reading pending messages"));
+        }
         tokio::select! {
-            changed = changes.changed() => {
+            permit = outgoing.reserve(), if !outbox.is_empty() => {
+                permit.map_err(io::Error::other)?.send(outbox.pop_front().unwrap());
+            }
+            Some(request) = requests.recv(), if outbox.is_empty() => {
+                if !supports_files {
+                    let _ = request.response.send(Err(io::Error::other(
+                        "the paired device must update copy-sync to receive files",
+                    )));
+                } else if let Some(message) = files.begin(request).await {
+                    outbox.push_back(Write::Frame(message));
+                }
+            }
+            chunk = files.read_chunk(), if outbox.is_empty() => {
+                outbox.push_back(Write::Frame(files.outgoing_frame(chunk)));
+            }
+            changed = changes.changed(), if outbox.is_empty() => {
                 changed.map_err(|error| io::Error::new(io::ErrorKind::BrokenPipe, error))?;
                 let change = changes.borrow_and_update().clone();
                 if change.revision != sent_revision {
                     if let Some(content) = change.content {
                         match content.to_message() {
                             Ok(message) => {
-                                timeout(SEND_TIMEOUT, ws.send(message))
-                                    .await?
-                                    .map_err(io::Error::other)?;
+                                outbox.push_back(Write::Frame(message));
                                 sent_revision = change.revision;
                             }
                             Err(error) => eprintln!("Could not send clipboard: {error}"),
@@ -152,13 +241,20 @@ async fn run(mut ws: WebSocket, clipboard: &Clipboard) -> io::Result<()> {
                     }
                 }
             }
-            incoming = ws.next() => {
+            incoming = source.next() => {
                 match incoming {
+                    Some(Ok(Message::Binary(bytes))) if supports_files && Transfers::is_file_message(&bytes) => {
+                        if let Some(message) = files.receive(&bytes).await? {
+                            outbox.push_back(Write::Frame(message));
+                        }
+                    }
                     Some(Ok(message @ (Message::Text(_) | Message::Binary(_)))) => {
                         receive(message, clipboard).await?;
                     }
                     Some(Ok(Message::Ping(_))) => {
-                        timeout(SEND_TIMEOUT, ws.flush()).await?.map_err(io::Error::other)?;
+                        if !outbox.iter().any(|write| matches!(write, Write::Flush)) {
+                            outbox.push_back(Write::Flush);
+                        }
                     }
                     Some(Ok(Message::Close(_))) | None => return Ok(()),
                     Some(Ok(_)) => {}
@@ -170,8 +266,10 @@ async fn run(mut ws: WebSocket, clipboard: &Clipboard) -> io::Result<()> {
                 if last_received.elapsed() >= CONNECTION_TIMEOUT {
                     return Err(io::Error::new(io::ErrorKind::TimedOut, "peer stopped responding"));
                 }
-                timeout(SEND_TIMEOUT, ws.send(Message::Ping(Vec::new())))
-                    .await?.map_err(io::Error::other)?;
+                if files.receipt_expired() {
+                    return Err(io::Error::new(io::ErrorKind::TimedOut, "peer did not confirm the file transfer"));
+                }
+                outbox.push_back(Write::Frame(Message::Ping(Vec::new())));
             }
         }
     }
@@ -188,7 +286,12 @@ async fn receive(message: Message, clipboard: &Clipboard) -> io::Result<()> {
     };
     match clipboard.write_if_current(content.clone(), revision).await {
         Ok(true) if matches!(content.as_ref(), ClipboardContent::Image(_)) => {
-            spawn_blocking(|| notify("Image copied to the clipboard"));
+            spawn_blocking(|| {
+                notify(
+                    "Received image from copy-sync",
+                    "Image copied to the clipboard",
+                )
+            });
         }
         Ok(_) => {}
         Err(error) if error.kind() == io::ErrorKind::BrokenPipe => return Err(error),

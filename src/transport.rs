@@ -20,7 +20,7 @@ use tokio_tungstenite::{accept_hdr_async_with_config, client_async_with_config, 
 use tungstenite::{
     client::IntoClientRequest,
     handshake::server::{Callback, ErrorResponse, Request, Response},
-    http::{header::SEC_WEBSOCKET_PROTOCOL, HeaderValue, StatusCode},
+    http::{header::SEC_WEBSOCKET_PROTOCOL, HeaderMap, HeaderValue, StatusCode},
 };
 
 use crate::{
@@ -29,6 +29,8 @@ use crate::{
 };
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(8);
+const FILE_TRANSFER_HEADER: &str = "x-copy-sync-file-transfer";
+const FILE_TRANSFER_VERSION: &str = "1";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
@@ -50,6 +52,7 @@ pub type WebSocket = WebSocketStream<TlsStream<TcpStream>>;
 pub struct Session {
     pub websocket: WebSocket,
     pub fingerprint: Fingerprint,
+    pub supports_files: bool,
 }
 
 pub fn listen(port: u16) -> io::Result<TcpListener> {
@@ -108,12 +111,18 @@ pub async fn accept(acceptor: &TlsAcceptor, stream: TcpStream, mode: Mode) -> io
         stream.set_nodelay(true)?;
         let tls: TlsStream<_> = acceptor.accept(stream).await?.into();
         let fingerprint = remote_fingerprint(&tls)?;
-        let websocket = accept_hdr_async_with_config(tls, mode, Some(websocket_config(mode)))
+        let mut supports_files = false;
+        let callback = SyncHandshake {
+            mode,
+            supports_files: &mut supports_files,
+        };
+        let websocket = accept_hdr_async_with_config(tls, callback, Some(websocket_config(mode)))
             .await
             .map_err(io::Error::other)?;
         Ok(Session {
             websocket,
             fingerprint,
+            supports_files,
         })
     })
     .await?
@@ -137,6 +146,12 @@ pub async fn dial(
         request
             .headers_mut()
             .insert(SEC_WEBSOCKET_PROTOCOL, protocol.clone());
+        if mode == Mode::Sync {
+            request.headers_mut().insert(
+                FILE_TRANSFER_HEADER,
+                HeaderValue::from_static(FILE_TRANSFER_VERSION),
+            );
+        }
         let (websocket, response) =
             client_async_with_config(request, tls, Some(websocket_config(mode)))
                 .await
@@ -149,9 +164,16 @@ pub async fn dial(
         Ok(Session {
             websocket,
             fingerprint,
+            supports_files: mode == Mode::Sync && supports_file_transfer(response.headers()),
         })
     })
     .await?
+}
+
+fn supports_file_transfer(headers: &HeaderMap) -> bool {
+    headers
+        .get(FILE_TRANSFER_HEADER)
+        .is_some_and(|version| version == FILE_TRANSFER_VERSION)
 }
 
 pub async fn dial_discovered(
@@ -193,13 +215,18 @@ fn remote_fingerprint(tls: &TlsStream<TcpStream>) -> io::Result<Fingerprint> {
     public_key_fingerprint(certificate.as_ref())
 }
 
-impl Callback for Mode {
+struct SyncHandshake<'a> {
+    mode: Mode,
+    supports_files: &'a mut bool,
+}
+
+impl Callback for SyncHandshake<'_> {
     fn on_request(
         self,
         request: &Request,
         mut response: Response,
     ) -> Result<Response, ErrorResponse> {
-        let protocol = HeaderValue::from_static(self.protocol());
+        let protocol = HeaderValue::from_static(self.mode.protocol());
         if request.headers().get(SEC_WEBSOCKET_PROTOCOL) != Some(&protocol) {
             let mut response = ErrorResponse::new(Some("Unsupported copy-sync protocol".into()));
             *response.status_mut() = StatusCode::BAD_REQUEST;
@@ -208,6 +235,13 @@ impl Callback for Mode {
         response
             .headers_mut()
             .insert(SEC_WEBSOCKET_PROTOCOL, protocol);
+        *self.supports_files = self.mode == Mode::Sync && supports_file_transfer(request.headers());
+        if *self.supports_files {
+            response.headers_mut().insert(
+                FILE_TRANSFER_HEADER,
+                HeaderValue::from_static(FILE_TRANSFER_VERSION),
+            );
+        }
         Ok(response)
     }
 }
