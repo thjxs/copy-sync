@@ -13,7 +13,6 @@ futures-util = "0.3.26"
 hex = "0.4"
 hostname = "0.4"
 mdns-sd = "0.20"
-notify-rust = "4.8.0"
 png = "0.18"
 rcgen = { version = "0.14", default-features = false, features = ["crypto", "ring"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
@@ -27,6 +26,9 @@ tokio-rustls = { version = "0.26", default-features = false, features = ["ring"]
 tokio-tungstenite = "0.18.0"
 tungstenite = "0.18.0"
 x509-parser = "0.18"
+
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+notify-rust = "4.8.0"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 calloop = "0.14"
