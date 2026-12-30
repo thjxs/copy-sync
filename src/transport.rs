@@ -21,10 +21,11 @@ use tungstenite::{
     client::IntoClientRequest,
     handshake::server::{Callback, ErrorResponse, Request, Response},
     http::{header::SEC_WEBSOCKET_PROTOCOL, HeaderMap, HeaderValue, StatusCode},
+    protocol::WebSocketConfig,
 };
 
 use crate::{
-    config::WEB_SOCKET_CONFIG,
+    config::MAX_IMAGE_BYTES,
     identity::{public_key_fingerprint, Fingerprint, Identity},
 };
 
@@ -194,14 +195,16 @@ pub async fn dial_discovered(
     Err(last_error)
 }
 
-fn websocket_config(mode: Mode) -> tungstenite::protocol::WebSocketConfig {
-    match mode {
-        Mode::Sync => WEB_SOCKET_CONFIG,
-        Mode::Pair => tungstenite::protocol::WebSocketConfig {
-            max_message_size: Some(2048),
-            max_frame_size: Some(2048),
-            ..WEB_SOCKET_CONFIG
-        },
+fn websocket_config(mode: Mode) -> WebSocketConfig {
+    let limit = match mode {
+        Mode::Sync => MAX_IMAGE_BYTES,
+        Mode::Pair => 2048,
+    };
+    WebSocketConfig {
+        max_message_size: Some(limit),
+        max_frame_size: Some(limit),
+        accept_unmasked_frames: false,
+        ..WebSocketConfig::default()
     }
 }
 
@@ -345,7 +348,31 @@ impl ClientCertVerifier for DeviceVerifier {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use futures_util::SinkExt;
     use rustls::pki_types::PrivateKeyDer;
+    use tungstenite::{protocol::Role, Message};
+
+    #[tokio::test]
+    async fn pairing_limits_messages_to_two_kibibytes() {
+        let (client, server) = tokio::io::duplex(8192);
+        let mut sender = WebSocketStream::from_raw_socket(client, Role::Client, None).await;
+        let mut receiver = WebSocketStream::from_raw_socket(
+            server,
+            Role::Server,
+            Some(websocket_config(Mode::Pair)),
+        )
+        .await;
+
+        let message = Message::Text("a".repeat(2048));
+        sender.send(message.clone()).await.unwrap();
+        assert_eq!(receiver.next().await.unwrap().unwrap(), message);
+
+        sender.send(Message::Text("a".repeat(2049))).await.unwrap();
+        assert!(matches!(
+            receiver.next().await,
+            Some(Err(tungstenite::Error::Capacity(_)))
+        ));
+    }
 
     fn identity() -> Identity {
         let cert = rcgen::generate_simple_self_signed(vec!["copy-sync.local".into()]).unwrap();
