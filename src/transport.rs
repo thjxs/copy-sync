@@ -4,7 +4,9 @@ use futures_util::{stream, StreamExt};
 use rustls::{
     client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
     client::Resumption,
-    crypto::{ring, verify_tls12_signature, verify_tls13_signature, WebPkiSupportedAlgorithms},
+    crypto::{
+        aws_lc_rs, verify_tls12_signature, verify_tls13_signature, WebPkiSupportedAlgorithms,
+    },
     pki_types::{CertificateDer, ServerName, UnixTime},
     server::danger::{ClientCertVerified, ClientCertVerifier},
     CertificateError, ClientConfig, DigitallySignedStruct, DistinguishedName, Error, ServerConfig,
@@ -69,7 +71,7 @@ pub fn listen(port: u16) -> io::Result<TcpListener> {
 }
 
 pub fn acceptor(identity: &Identity, expected: Option<Fingerprint>) -> io::Result<TlsAcceptor> {
-    let provider = Arc::new(ring::default_provider());
+    let provider = Arc::new(aws_lc_rs::default_provider());
     let verifier = Arc::new(DeviceVerifier {
         expected,
         algorithms: provider.signature_verification_algorithms,
@@ -88,7 +90,7 @@ pub fn acceptor(identity: &Identity, expected: Option<Fingerprint>) -> io::Resul
 }
 
 pub fn connector(identity: &Identity, expected: Option<Fingerprint>) -> io::Result<TlsConnector> {
-    let provider = Arc::new(ring::default_provider());
+    let provider = Arc::new(aws_lc_rs::default_provider());
     let verifier = Arc::new(DeviceVerifier {
         expected,
         algorithms: provider.signature_verification_algorithms,
